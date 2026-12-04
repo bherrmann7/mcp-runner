@@ -17,6 +17,28 @@ const EMAIL_COUNT = 20;
 const dayOffsetArg = args.find(a => /^-?\d+$/.test(a));
 const DAY_OFFSET = dayOffsetArg !== undefined ? parseInt(dayOffsetArg, 10) : null;
 
+// Max's wake-up times. Thursday flips between early and late every week, and
+// Friday is always the opposite of Thursday. ANCHOR is a Thursday that was early.
+const MAX_EARLY_THURSDAY_ANCHOR = new Date(2026, 11, 3); // Thu Dec 3, 2026
+const MAX_EARLY = [7, 30];
+const MAX_LATE = [9, 30];
+
+/**
+ * Max's wake-up [hour, minute] for the given date, or null if he has no shift.
+ */
+function maxWakeTime(date) {
+    const day = date.getDay(); // 0 Sun .. 6 Sat
+    if (day === 3 || day === 6) return MAX_EARLY; // Wed, Sat
+    if (day !== 4 && day !== 5) return null;
+
+    // Find this week's Thursday and count whole weeks from the anchor.
+    const thursday = new Date(date.getFullYear(), date.getMonth(), date.getDate() - (day - 4));
+    const weeks = Math.round((thursday - MAX_EARLY_THURSDAY_ANCHOR) / (7 * 24 * 60 * 60 * 1000));
+    const earlyThursday = weeks % 2 === 0;
+    const early = day === 4 ? earlyThursday : !earlyThursday;
+    return early ? MAX_EARLY : MAX_LATE;
+}
+
 function isAllDay(event) {
     const start = new Date(event.Start);
     const end = new Date(event.End);
@@ -234,6 +256,7 @@ async function showTomorrowEvents(mcpManager) {
                 success: true,
                 eventsCount: allEvents.length,
                 date: targetDate.toLocaleDateString(),
+                targetDate,
                 events: allEvents,
                 calendarsChecked: accounts.length
             };
@@ -244,6 +267,7 @@ async function showTomorrowEvents(mcpManager) {
                 success: true,
                 eventsCount: 0,
                 date: targetDate.toLocaleDateString(),
+                targetDate,
                 events: [],
                 calendarsChecked: accounts.length,
                 calendarSummary: {}
@@ -308,10 +332,15 @@ async function showWorkEmail(mcpManager) {
 }
 
 /**
- * Set a wake-up alarm, an exercise alarm, and one 5 minutes before each timed event.
+ * Set a "Check on Max" alarm on his work days. When there are events, also set
+ * a wake-up alarm, an exercise alarm, and one 5 minutes before each timed event.
  */
-async function setAlarmsForEvents(events) {
+async function setAlarms(events, maxWake) {
     const deviceId = getConnectedDevice();
+    if (maxWake) {
+        await setAlarm(deviceId, maxWake[0], maxWake[1], "Check on Max");
+    }
+    if (events.length === 0) return;
     await setAlarm(deviceId, 7, 30, "wake up");
     await setAlarm(deviceId, 12, 0, "exercise");
     for (const event of events) {
@@ -335,8 +364,12 @@ async function dailyBriefing(mcpManager) {
         await showWorkEmail(mcpManager);
     }
 
-    if (!NO_ALARM && result.events && result.events.length > 0) {
-        await setAlarmsForEvents(result.events);
+    if (!NO_ALARM) {
+        const events = result.events || [];
+        const maxWake = result.targetDate ? maxWakeTime(result.targetDate) : null;
+        if (events.length > 0 || maxWake) {
+            await setAlarms(events, maxWake);
+        }
     }
 
     return result;
