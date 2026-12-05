@@ -22,6 +22,8 @@ const DAY_OFFSET = dayOffsetArg !== undefined ? parseInt(dayOffsetArg, 10) : nul
 const MAX_EARLY_THURSDAY_ANCHOR = new Date(2026, 11, 3); // Thu Dec 3, 2026
 const MAX_EARLY = [7, 30];
 const MAX_LATE = [9, 30];
+// Bob's own wake-up time on days with events.
+const WAKE_UP = [7, 30];
 
 /**
  * Max's wake-up [hour, minute] for the given date, or null if he has no shift.
@@ -136,6 +138,144 @@ function deduplicateEvents(events) {
 /**
  * Show tomorrow's calendar events from all calendars for work account
  */
+const CALENDAR_SERVER = `${process.env.HOME}/prj/google-calendar-mcp-server`;
+
+/** One or more calendars could not be read. `problems` is [{ account, calendar?, message }]. */
+class CalendarError extends Error {
+    constructor(problems) {
+        super(problems.map(p => `${p.account}${p.calendar ? ` / ${p.calendar}` : ''}: ${p.message}`).join('; '));
+        this.problems = problems;
+    }
+}
+
+/** What to do about one calendar problem, judged from its message. */
+function repairStep({ account, calendar, message }) {
+    const signIn = `sign in again: ${CALENDAR_SERVER}/bin/Debug/net9.0/GoogleCalendarMcpServer --auth ${account}\n` +
+        `        (if this happens about weekly, the Google Cloud project's OAuth consent screen is in\n` +
+        `        "Testing", which expires sign-ins after 7 days; publish it to "In production")`;
+    if (/invalid_grant|expired|revoked|unauthori[sz]ed|401|invalid_client|token/i.test(message)) return signIn;
+    if (/timed out/i.test(message)) return `the server is probably waiting on a browser login; ${signIn}`;
+    if (/ENOENT|spawn|Connection closed|EACCES/i.test(message)) {
+        return `the calendar server won't start; rebuild it: cd ${CALENDAR_SERVER} && dotnet build`;
+    }
+    if (/ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT|network|No such host|HttpRequest/i.test(message)) {
+        return 'no connection to Google: check the network, then run again';
+    }
+    if (calendar && /not ?found|404|forbidden|403/i.test(message)) {
+        return `"${calendar}" is no longer shared with ${account}: re-share it, or remove it from that account's calendar list`;
+    }
+    return `unrecognised error; try signing in again: ${CALENDAR_SERVER}/bin/Debug/net9.0/GoogleCalendarMcpServer --auth ${account}`;
+}
+
+/**
+ * Print what failed and how to fix it, then put one alarm on the phone two
+ * minutes out so the failure reaches the watch too. Alarms already on the
+ * phone are left alone.
+ */
+async function reportCalendarFailure(error) {
+    const problems = error.problems ?? [{ account: 'all', message: error.message }];
+    console.log('\n:: \u274c CALENDAR FAILED - NO ALARMS SET ::\n');
+    console.log('   Meetings could be missing, so the phone\'s alarms were not changed.\n');
+    for (const problem of problems) {
+        const where = problem.calendar ? `${problem.account} / ${problem.calendar}` : problem.account;
+        console.log(`   \u2022 ${where}: ${problem.message}`);
+        console.log(`     Fix: ${repairStep(problem)}\n`);
+    }
+    console.log('   Then run this script again.');
+    process.exitCode = 1;
+
+    if (NO_ALARM) return;
+    try {
+        const deviceId = getConnectedDevice();
+        const when = new Date(Date.now() + 2 * 60 * 1000);
+        await setAlarm(deviceId, when.getHours(), when.getMinutes(), 'CALENDAR FAILED check meetings');
+        console.log(`   Set a ${when.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })} "CALENDAR FAILED" alarm on the phone`);
+    } catch {
+        // No phone: the console report above is all there is.
+    }
+}
+
+/**
+ * Every event on the given day across the work and home calendars, deduplicated
+ * and sorted by start time. Throws CalendarError if any calendar can't be read.
+ */
+async function fetchEvents(mcpManager, date) {
+    const dayAfter = new Date(date);
+    dayAfter.setDate(dayAfter.getDate() + 1);
+
+    // Format dates in local timezone to avoid UTC conversion issues
+    const formatLocalDate = (date) => {
+        const year = date.getFullYear();
+        const month = String(date.getMonth() + 1).padStart(2, '0');
+        const day = String(date.getDate()).padStart(2, '0');
+        return `${year}-${month}-${day}`;
+    };
+
+    const timeMin = formatLocalDate(date) + 'T00:00:00';
+    const timeMax = formatLocalDate(dayAfter) + 'T00:00:00';
+
+    const accounts = ['work', 'home'];
+    let allEvents = [];
+    // Any calendar that can't be read fails the whole fetch: a partial day would
+    // silently leave meetings without alarms.
+    const problems = [];
+    const result = async (args, tool) => {
+        const response = await mcpManager.callTool('google-calendar', tool, args);
+        const text = response?.content?.[0]?.text;
+        if (!text) throw new Error('empty response from the calendar server');
+        const data = JSON.parse(text);
+        if (data.error) throw new Error(data.error);
+        return data;
+    };
+
+    for (const account of accounts) {
+        let calendars;
+        try {
+            calendars = (await result({account}, 'list_calendars')).Calendars || [];
+            if (calendars.length === 0) throw new Error('no calendars returned');
+        } catch (error) {
+            problems.push({ account, message: error.message });
+            continue;
+        }
+
+        for (const calendar of calendars) {
+            try {
+                const eventsData = await result({
+                    account,
+                    calendarId: calendar.Id,
+                    timeMin: timeMin,
+                    timeMax: timeMax,
+                    maxResults: 250
+                }, 'list_events');
+                for (const event of eventsData.Events || []) {
+                    event.CalendarName = calendar.Summary;
+                    event.CalendarId = calendar.Id;
+                    event.IsPrimary = calendar.Primary || false;
+                    event.Account = account;
+                    allEvents.push(event);
+                }
+            } catch (error) {
+                problems.push({ account, calendar: calendar.Summary, message: error.message });
+            }
+        }
+    }
+    if (problems.length > 0) throw new CalendarError(problems);
+
+    // Deduplicate: when events share the same start+end time, keep the
+    // one with more information (has a title). This handles the home
+    // calendar mirroring work events without titles.
+    allEvents = deduplicateEvents(allEvents);
+
+    // Sort all events by start time
+    allEvents.sort((a, b) => {
+        const timeA = new Date(a.Start);
+        const timeB = new Date(b.Start);
+        return timeA - timeB;
+    });
+
+    return allEvents;
+}
+
 async function showTomorrowEvents(mcpManager) {
     try {
         // Calculate target date based on current time
@@ -149,91 +289,7 @@ async function showTomorrowEvents(mcpManager) {
             targetDate.setDate(targetDate.getDate() + 1);
         }
 
-        const dayAfter = new Date(targetDate);
-        dayAfter.setDate(dayAfter.getDate() + 1);
-
-        // Format dates in local timezone to avoid UTC conversion issues
-        const formatLocalDate = (date) => {
-            const year = date.getFullYear();
-            const month = String(date.getMonth() + 1).padStart(2, '0');
-            const day = String(date.getDate()).padStart(2, '0');
-            return `${year}-${month}-${day}`;
-        };
-
-        const timeMin = formatLocalDate(targetDate) + 'T00:00:00';
-        const timeMax = formatLocalDate(dayAfter) + 'T00:00:00';
-
-        const accounts = ['work', 'home'];
-        let allEvents = [];
-
-        for (const account of accounts) {
-            const calendarsResult = await mcpManager.callTool(
-                'google-calendar',
-                'list_calendars',
-                {account}
-            );
-
-            if (!calendarsResult.content || !calendarsResult.content[0]) {
-                console.log(`⚠️  Failed to get calendars for ${account} account`);
-                continue;
-            }
-
-            const calendarsData = JSON.parse(calendarsResult.content[0].text);
-
-            if (calendarsData.error || !calendarsData.Calendars || calendarsData.Calendars.length === 0) {
-                console.log(`⚠️  Error accessing ${account} calendars:`, calendarsData.error);
-                continue;
-            }
-
-            for (const calendar of calendarsData.Calendars) {
-                try {
-                    const eventsResult = await mcpManager.callTool(
-                        'google-calendar',
-                        'list_events',
-                        {
-                            account,
-                            calendarId: calendar.Id,
-                            timeMin: timeMin,
-                            timeMax: timeMax,
-                            maxResults: 50
-                        }
-                    );
-
-                    if (eventsResult.content && eventsResult.content[0] && eventsResult.content[0].text) {
-                        const eventsData = JSON.parse(eventsResult.content[0].text);
-
-                        if (eventsData.error) {
-                            console.log(`      ⚠️  Error accessing "${calendar.Summary}": ${eventsData.error}`);
-                            continue;
-                        }
-
-                        if (eventsData.Events && eventsData.Events.length > 0) {
-                            eventsData.Events.forEach(event => {
-                                event.CalendarName = calendar.Summary;
-                                event.CalendarId = calendar.Id;
-                                event.IsPrimary = calendar.Primary || false;
-                                event.Account = account;
-                            });
-                            allEvents.push(...eventsData.Events);
-                        }
-                    }
-                } catch (error) {
-                    console.log(`      ❌ Failed to get events from "${calendar.Summary}": ${error.message}`);
-                }
-            }
-        }
-
-        // Deduplicate: when events share the same start+end time, keep the
-        // one with more information (has a title). This handles the home
-        // calendar mirroring work events without titles.
-        allEvents = deduplicateEvents(allEvents);
-
-        // Sort all events by start time
-        allEvents.sort((a, b) => {
-            const timeA = new Date(a.Start);
-            const timeB = new Date(b.Start);
-            return timeA - timeB;
-        });
+        const allEvents = await fetchEvents(mcpManager, targetDate);
 
         // Display which day we're showing
         let dayLabel;
@@ -258,7 +314,6 @@ async function showTomorrowEvents(mcpManager) {
                 date: targetDate.toLocaleDateString(),
                 targetDate,
                 events: allEvents,
-                calendarsChecked: accounts.length
             };
 
         } else {
@@ -269,14 +324,12 @@ async function showTomorrowEvents(mcpManager) {
                 date: targetDate.toLocaleDateString(),
                 targetDate,
                 events: [],
-                calendarsChecked: accounts.length,
                 calendarSummary: {}
             };
         }
 
     } catch (error) {
-        console.error("❌ Failed to get tomorrow's events:", error.message);
-        return {error: error.message};
+        return {error};
     }
 }
 
@@ -331,25 +384,83 @@ async function showWorkEmail(mcpManager) {
     }
 }
 
+/** `date` at hour:minute. */
+function at(date, [hour, minute]) {
+    return new Date(date.getFullYear(), date.getMonth(), date.getDate(), hour, minute);
+}
+
 /**
- * Set a "Check on Max" alarm on his work days. When there are events, also set
- * a wake-up alarm, an exercise alarm, and one 5 minutes before each timed event.
+ * The day an alarm set now for hour:minute will ring. A phone alarm has no
+ * date: it rings the next time that clock time comes round.
  */
-async function setAlarms(events, maxWake) {
-    const deviceId = getConnectedDevice();
-    if (maxWake) {
-        await setAlarm(deviceId, maxWake[0], maxWake[1], "Check on Max");
+function ringDay(now, time) {
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    return at(today, time) > now
+        ? today
+        : new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+}
+
+const sameDay = (a, b) => a.toDateString() === b.toDateString();
+
+/**
+ * The alarms to set, as { time: [hour, minute], label }.
+ *
+ * Morning alarms follow the day they will ring on, which after a 9am sync is
+ * tomorrow:
+ * - "Check on Max" at 7:30 or 9:30 when Max works at that time that day.
+ * - "wake up" at 7:30 when that day has events. When Max is up at 7:30 too, the
+ *   two become one "Wake up Max" alarm.
+ *
+ * The rest belong to the day shown (`day`, with its `events`) and are skipped
+ * once their time has passed, since they would otherwise ring a day late:
+ * - "exercise" at noon, on a day with events.
+ * - One 5 minutes before each timed event, except crystal's.
+ */
+async function planAlarms(mcpManager, day, events) {
+    const now = new Date();
+    const eventsOn = async date => sameDay(date, day) ? events : fetchEvents(mcpManager, date);
+    const alarms = [];
+
+    const wakeDay = ringDay(now, WAKE_UP);
+    const wakeUp = (await eventsOn(wakeDay)).length > 0;
+    let wakeWithMax = false;
+    for (const time of [MAX_EARLY, MAX_LATE]) {
+        const maxWake = maxWakeTime(ringDay(now, time));
+        if (maxWake !== time) continue;
+        if (wakeUp && time[0] === WAKE_UP[0] && time[1] === WAKE_UP[1]) {
+            wakeWithMax = true;
+        } else {
+            alarms.push({ time, label: "Check on Max" });
+        }
     }
-    if (events.length === 0) return;
-    await setAlarm(deviceId, 7, 30, "wake up");
-    await setAlarm(deviceId, 12, 0, "exercise");
+    if (wakeUp) alarms.push({ time: WAKE_UP, label: wakeWithMax ? "Wake up Max" : "wake up" });
+
+    const upcoming = date => date > now && sameDay(ringDay(now, [date.getHours(), date.getMinutes()]), date);
+    if (events.length > 0 && upcoming(at(day, [12, 0]))) {
+        alarms.push({ time: [12, 0], label: "exercise" });
+    }
     for (const event of events) {
         if (isAllDay(event)) continue;
         const calLabel = event.IsPrimary ? event.Account : event.CalendarName.split('@')[0];
         if (calLabel === 'crystal') continue;
-        const startTimeBefore = new Date(event.Start);
-        startTimeBefore.setMinutes(startTimeBefore.getMinutes() - 5);
-        await setAlarm(deviceId, startTimeBefore.getHours(), startTimeBefore.getMinutes(), event.Summary || 'No title');
+        const before = new Date(event.Start);
+        before.setMinutes(before.getMinutes() - 5);
+        if (!upcoming(before)) continue;
+        alarms.push({ time: [before.getHours(), before.getMinutes()], label: event.Summary || 'No title' });
+    }
+    return alarms;
+}
+
+/**
+ * Delete every alarm on the phone, then set `alarms`. A day with nothing to set
+ * still clears, so yesterday's alarms never carry over.
+ */
+async function setAlarms(alarms) {
+    const deviceId = getConnectedDevice();
+    await clearAlarms(deviceId);
+    for (const { time: [hour, minute], label } of alarms) {
+        await setAlarm(deviceId, hour, minute, label);
+        console.log(`   Set ${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')} ${label}`);
     }
 }
 
@@ -364,12 +475,16 @@ async function dailyBriefing(mcpManager) {
         await showWorkEmail(mcpManager);
     }
 
-    if (!NO_ALARM) {
-        const events = result.events || [];
-        const maxWake = result.targetDate ? maxWakeTime(result.targetDate) : null;
-        if (events.length > 0 || maxWake) {
-            await setAlarms(events, maxWake);
+    if (result.error) {
+        await reportCalendarFailure(result.error);
+    } else if (!NO_ALARM) {
+        let alarms;
+        try {
+            alarms = await planAlarms(mcpManager, result.targetDate, result.events);
+        } catch (error) {
+            await reportCalendarFailure(error); // reading tomorrow's calendar failed
         }
+        if (alarms) await setAlarms(alarms);
     }
 
     return result;
@@ -413,6 +528,97 @@ function getConnectedDevice() {
     }
 }
 
+const CLOCK_PACKAGE = 'com.google.android.deskclock';
+const CLOCK_ID = `${CLOCK_PACKAGE}:id`;
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function adbShell(deviceId, command) {
+    return execFileSync(ADB_PATH, ['-s', deviceId, 'shell', command], { encoding: 'utf8' });
+}
+
+/** The screen's view tree, as uiautomator XML. */
+function dumpUi(deviceId) {
+    return adbShell(deviceId, 'uiautomator dump /sdcard/window_dump.xml >/dev/null && cat /sdcard/window_dump.xml');
+}
+
+/** [x1, y1, x2, y2] of the first view whose attributes match `pattern`, or null. */
+function findBounds(ui, pattern) {
+    for (const node of ui.match(/<node [^>]*>/g) || []) {
+        if (!pattern.test(node)) continue;
+        const b = node.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);
+        if (b) return b.slice(1).map(Number);
+    }
+    return null;
+}
+
+function tap(deviceId, x, y) {
+    adbShell(deviceId, `input tap ${Math.round(x)} ${Math.round(y)}`);
+}
+
+/**
+ * Leave the phone with no alarms at all, so the day's alarms are the only ones:
+ *
+ * 1. Clear the Clock app's data. Android has no intent that deletes alarms, and
+ *    this needs no root. It also resets Clock settings.
+ * 2. Open the Clock app and tap "Sync Alarms" on the "Sync phone and watch
+ *    alarms" prompt that the clear brings back.
+ * 3. Delete the two switched-off alarms the Clock app recreates (8:30 Mon-Fri,
+ *    9:00 Sat & Sun) by opening each card and tapping Delete. Only switched-off
+ *    alarms are deleted, so a mistake here can never remove a live one.
+ *
+ * Steps 2 and 3 tap the screen, so they need the phone unlocked; it stays awake
+ * on USB (`adb shell svc power stayon usb`).
+ */
+async function clearAlarms(deviceId) {
+    adbShell(deviceId, `pm clear ${CLOCK_PACKAGE}`);
+    console.log('\n:: ALARMS ::\n\n   Cleared all alarms');
+
+    if (adbShell(deviceId, 'dumpsys window').includes('isKeyguardShowing=true')) {
+        console.log('   \u26a0\ufe0f  Phone is locked: answer the Clock app\'s watch-sync prompt and delete its two default alarms by hand');
+        return;
+    }
+
+    adbShell(deviceId, 'am start -a android.intent.action.SHOW_ALARMS');
+    let ui = '';
+    let synced = false;
+    for (let attempt = 0; attempt < 6 && !synced; attempt++) {
+        await sleep(1500);
+        ui = dumpUi(deviceId);
+        const button = findBounds(ui, new RegExp(`resource-id="${CLOCK_ID}/alarm_sync_promotion_next"`));
+        if (button) {
+            tap(deviceId, (button[0] + button[2]) / 2, (button[1] + button[3]) / 2);
+            console.log('   Answered "Sync Alarms" on the watch-sync prompt');
+            synced = true;
+            await sleep(1500);
+        } else if (ui.includes(`${CLOCK_ID}/alarm_card"`)) {
+            break; // alarm list is up with no prompt
+        }
+    }
+    if (!synced) console.log('   No watch-sync prompt appeared');
+
+    const offCard = new RegExp(`resource-id="${CLOCK_ID}/alarm_card"[^>]*content-desc="[^"]*currently disabled`);
+    let deleted = 0;
+    for (let attempt = 0; attempt < 4; attempt++) {
+        const card = findBounds(dumpUi(deviceId), offCard);
+        if (!card) break;
+        // Tap the card's header strip, clear of the time (opens a picker) and the
+        // switch, to open its Edit screen. The first tap after the sync prompt is
+        // swallowed, so try twice.
+        let del = null;
+        for (let t = 0; t < 2 && !del; t++) {
+            tap(deviceId, card[0] + (card[2] - card[0]) * 0.65, card[1] + (card[3] - card[1]) * 0.2);
+            await sleep(1500);
+            del = findBounds(dumpUi(deviceId), new RegExp(`resource-id="${CLOCK_ID}/delete_button"`));
+        }
+        if (!del) break;
+        tap(deviceId, (del[0] + del[2]) / 2, (del[1] + del[3]) / 2);
+        deleted++;
+        await sleep(1500);
+    }
+    console.log(`   Deleted ${deleted} default alarm${deleted === 1 ? '' : 's'}`);
+}
+
 async function setAlarm(deviceId, hour, minute, message) {
     // Strip shell metacharacters to prevent command injection via event titles
     const safeMessage = message.replace(/["`$\\;|&<>(){}[\]!#~*?]/g, '');
@@ -438,7 +644,7 @@ async function main() {
         console.error("Script failed:", error);
         process.exit(1);
     }
-    process.exit(0);
+    process.exit(process.exitCode ?? 0);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

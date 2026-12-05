@@ -25,7 +25,7 @@ There is no build step, linter, or test framework configured.
 **Server configs** are defined in `config.js` (gitignored). Copy `config.example.js` to get started. The `servers` section maps server names to their stdio command/args/env.
 
 **Workflow scripts** live in `examples/` and import from `../index.js` and `../config.js`:
-- `setWorkDayAlarms.js` — the daily briefing: prints Google Calendar events, then work (bob@eqengineered.com) inbox subjects, then sets Android alarms via ADB. Supports `-na`/`--no-alarm` and `-ne`/`--no-email` flags.
+- `setWorkDayAlarms.js` — the daily briefing: prints Google Calendar events, then work (bob@eqengineered.com) inbox subjects, then replaces the phone's alarms via ADB: clears Google Clock's data, answers its watch-sync prompt and deletes its default alarms by tapping the screen (phone must be unlocked; `adb shell svc power stayon usb` keeps it awake), then sets the day's alarms. Any calendar read failure aborts before touching alarms and prints repair steps. Supports `-na`/`--no-alarm` and `-ne`/`--no-email` flags.
 - `jira.js` — queries Jira sprint items via Atlassian MCP server. Uses `config.jira` for credentials/settings.
 - `list-inbox.js` — lists Gmail inbox subjects via the gmail MCP server.
 - `list-tools.js` — utility to discover tools available on an MCP server.
