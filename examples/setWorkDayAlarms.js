@@ -556,6 +556,23 @@ function tap(deviceId, x, y) {
     adbShell(deviceId, `input tap ${Math.round(x)} ${Math.round(y)}`);
 }
 
+const isLocked = deviceId => adbShell(deviceId, 'dumpsys window').includes('isKeyguardShowing=true');
+
+/** Wake the screen and wait up to two minutes for the phone to be unlocked. */
+async function waitForUnlock(deviceId) {
+    adbShell(deviceId, 'input keyevent KEYCODE_WAKEUP');
+    if (!isLocked(deviceId)) return true;
+    console.log('   \ud83d\udd12 Unlock the phone to continue (waiting up to 2 minutes)...');
+    for (let waited = 0; waited < 120000; waited += 2000) {
+        await sleep(2000);
+        if (!isLocked(deviceId)) {
+            await sleep(1000); // let the home screen settle before driving the Clock app
+            return true;
+        }
+    }
+    return false;
+}
+
 /**
  * Leave the phone with no alarms at all, so the day's alarms are the only ones:
  *
@@ -567,15 +584,19 @@ function tap(deviceId, x, y) {
  *    9:00 Sat & Sun) by opening each card and tapping Delete. Only switched-off
  *    alarms are deleted, so a mistake here can never remove a live one.
  *
- * Steps 2 and 3 tap the screen, so they need the phone unlocked; it stays awake
- * on USB (`adb shell svc power stayon usb`).
+ * Steps 2 and 3 tap the screen, so they need the phone unlocked: wait for that
+ * before clearing anything. It stays awake on USB (`adb shell svc power stayon
+ * usb`), but plugging it in doesn't unlock it.
  */
 async function clearAlarms(deviceId) {
-    adbShell(deviceId, `pm clear ${CLOCK_PACKAGE}`);
-    console.log('\n:: ALARMS ::\n\n   Cleared all alarms');
+    console.log('\n:: ALARMS ::\n');
+    const unlocked = await waitForUnlock(deviceId);
 
-    if (adbShell(deviceId, 'dumpsys window').includes('isKeyguardShowing=true')) {
-        console.log('   \u26a0\ufe0f  Phone is locked: answer the Clock app\'s watch-sync prompt and delete its two default alarms by hand');
+    adbShell(deviceId, `pm clear ${CLOCK_PACKAGE}`);
+    console.log('   Cleared all alarms');
+
+    if (!unlocked) {
+        console.log('   \u26a0\ufe0f  Phone stayed locked: answer the Clock app\'s watch-sync prompt and delete its two default alarms by hand');
         return;
     }
 
