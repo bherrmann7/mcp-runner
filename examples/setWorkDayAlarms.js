@@ -462,6 +462,8 @@ async function setAlarms(alarms) {
         await setAlarm(deviceId, hour, minute, label);
         console.log(`   Set ${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')} ${label}`);
     }
+    // Leave the phone on its home screen rather than in the Clock app
+    adbShell(deviceId, 'input keyevent KEYCODE_HOME');
 }
 
 /**
