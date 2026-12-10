@@ -305,8 +305,19 @@ async function showTomorrowEvents(mcpManager) {
 
         console.log(`\n:: ${dayLabel} - ${dayName} ${monthDay} ::`);
 
+        // Max's wake-up shows in the table like an event, but stays out of
+        // `events`: the alarm plan adds his alarm itself.
+        const maxWake = maxWakeTime(targetDate);
+        const shown = maxWake
+            ? [...allEvents, {
+                Start: at(targetDate, maxWake).toISOString(),
+                CalendarName: 'max',
+                Summary: `Max wakes up (${maxWake === MAX_EARLY ? 'early' : 'late'})`,
+            }].sort((a, b) => new Date(a.Start) - new Date(b.Start))
+            : allEvents;
+        if (shown.length > 0) console.log('\n' + formatEventsTable(shown));
+
         if (allEvents.length > 0) {
-            console.log('\n' + formatEventsTable(allEvents));
 
             return {
                 success: true,
@@ -317,7 +328,7 @@ async function showTomorrowEvents(mcpManager) {
             };
 
         } else {
-            console.log("\n🎉 No events scheduled");
+            if (shown.length === 0) console.log("\n🎉 No events scheduled");
             return {
                 success: true,
                 eventsCount: 0,
@@ -479,14 +490,23 @@ async function dailyBriefing(mcpManager) {
 
     if (result.error) {
         await reportCalendarFailure(result.error);
-    } else if (!NO_ALARM) {
+    } else {
         let alarms;
         try {
             alarms = await planAlarms(mcpManager, result.targetDate, result.events);
         } catch (error) {
             await reportCalendarFailure(error); // reading tomorrow's calendar failed
         }
-        if (alarms) await setAlarms(alarms);
+        if (alarms && NO_ALARM) {
+            console.log('\n:: ALARMS - not set on the phone (-na) ::\n');
+            if (alarms.length === 0) console.log('   (none)');
+            const byTime = [...alarms].sort((a, b) => a.time[0] * 60 + a.time[1] - (b.time[0] * 60 + b.time[1]));
+            for (const { time: [hour, minute], label } of byTime) {
+                console.log(`   ${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')} ${label}`);
+            }
+        } else if (alarms) {
+            await setAlarms(alarms);
+        }
     }
 
     return result;
